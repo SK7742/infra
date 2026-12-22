@@ -18,7 +18,7 @@ on:
 
   # Optional IaC trigger: reload Elastic stack only when its config changes
   push:
-    branches: [master]
+    branches: [main]
     paths:
       - 'docker-compose-elastic.yml'
       - 'observability/filebeat.yml'
