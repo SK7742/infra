@@ -1,0 +1,162 @@
+name: Local Infra Stack (Vault & Elastic CLM)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Action to run"
+        required: true
+        default: "start"
+        type: choice
+        options: ["start", "stop", "restart", "status"]
+      component:
+        description: "Target component"
+        required: true
+        default: "all"
+        type: choice
+        options: ["all", "vault", "elastic"]
+
+  # Optional IaC trigger: reload Elastic stack only when its config changes
+  push:
+    branches: [master]
+    paths:
+      - 'docker-compose-elastic.yml'
+      - 'observability/filebeat.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  manage-infra:
+    name: Manage Local Infra Stack
+    runs-on: [self-hosted, windows]
+    environment:
+      name: local
+    env:
+      ACTION: ${{ inputs.action || 'start' }}
+      COMPONENT: ${{ inputs.component || 'elastic' }}
+      VAULT_ADDR: "http://127.0.0.1:8200"
+      VAULT_CONFIG: "C:\\vault\\vault.hcl"
+      COMPOSE_FILE: "docker-compose-elastic.yml"
+      REPO_DIR: "C:\\workspace\\intelliJ\\learning"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # ── VAULT ────────────────────────────────────────────────────
+      - name: Manage Vault
+        if: env.COMPONENT == 'all' || env.COMPONENT == 'vault'
+        shell: powershell
+        env:
+          VAULT_UNSEAL_KEY: ${{ secrets.VAULT_UNSEAL_KEY }}
+        run: |
+          function Show-VaultStatus {
+            vault status
+            Write-Host "vault status exit code: $LASTEXITCODE (0=unsealed, 2=sealed, 1=down/error)"
+          }
+
+          if ($env:ACTION -eq "status") {
+            Show-VaultStatus
+            exit 0
+          }
+
+          if ($env:ACTION -eq "stop" -or $env:ACTION -eq "restart") {
+            $procs = Get-Process -Name vault -ErrorAction SilentlyContinue
+            if ($procs) {
+              $procs | Stop-Process -Force
+              Start-Sleep -Seconds 1
+              Write-Host "Vault stopped."
+            } else {
+              Write-Host "Vault was not running."
+            }
+          }
+
+          if ($env:ACTION -eq "start" -or $env:ACTION -eq "restart") {
+            # Start Vault only if not already listening
+            vault status | Out-Null
+            if ($LASTEXITCODE -eq 1) {
+              Write-Host "Starting Vault with $env:VAULT_CONFIG ..."
+              # Prevent GitHub Actions runner from killing Vault when the job exits
+              $savedTracking = $env:RUNNER_TRACKING_ID
+              $env:RUNNER_TRACKING_ID = ""
+              Start-Process -FilePath "vault" `
+                -ArgumentList "server -config=`"$env:VAULT_CONFIG`"" `
+                -WindowStyle Hidden
+              $env:RUNNER_TRACKING_ID = $savedTracking
+
+              for ($i = 1; $i -le 30; $i++) {
+                vault status | Out-Null
+                if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 2) { break }
+                Start-Sleep -Milliseconds 500
+              }
+            }
+
+            # Unseal if sealed (exit code 2)
+            vault status | Out-Null
+            if ($LASTEXITCODE -eq 2) {
+              Write-Host "Unsealing Vault..."
+              vault operator unseal "$env:VAULT_UNSEAL_KEY" | Out-Null
+            }
+
+            # Verify unsealed (exit code 0)
+            vault status
+            if ($LASTEXITCODE -ne 0) {
+              throw "Vault failed to reach unsealed state (exit code: $LASTEXITCODE)"
+            }
+            Write-Host "Vault is UP and unsealed at $env:VAULT_ADDR"
+          }
+
+      # ── ELASTIC CLM (Elasticsearch + Kibana + Filebeat) ──────────
+      - name: Manage Elastic CLM
+        if: env.COMPONENT == 'all' || env.COMPONENT == 'elastic'
+        shell: powershell
+        run: |
+          # Ensure Podman machine is running for start/restart
+          if ($env:ACTION -eq "start" -or $env:ACTION -eq "restart") {
+            $state = podman machine inspect podman-machine-default --format '{{.State}}'
+            if ($state -ne "running") {
+              Write-Host "Starting podman-machine-default..."
+              podman machine start
+            }
+          }
+
+          # Use your host project dir so ./logs bind-mount matches IntelliJ + learning-app
+          $composeArgs = @("-p", "learning", "-f", "$env:REPO_DIR\$env:COMPOSE_FILE")
+
+          switch ($env:ACTION) {
+            "status" {
+              podman compose @composeArgs ps
+            }
+            "stop" {
+              # Stops Elastic stack WITHOUT deleting es-data / filebeat-data volumes
+              podman compose @composeArgs down
+            }
+            "restart" {
+              podman compose @composeArgs down
+              podman compose @composeArgs up -d
+            }
+            "start" {
+              podman compose @composeArgs up -d
+            }
+          }
+
+          if ($env:ACTION -eq "start" -or $env:ACTION -eq "restart") {
+            Write-Host "Waiting for Elasticsearch..."
+            $ready = $false
+            for ($i = 1; $i -le 30; $i++) {
+              try {
+                $h = Invoke-RestMethod -Uri "http://localhost:9200/_cluster/health" -TimeoutSec 3
+                if ($h.status -in @("green", "yellow")) {
+                  Write-Host "Elasticsearch health: $($h.status)"
+                  $ready = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Seconds 2
+              }
+            }
+            if (-not $ready) { throw "Elasticsearch did not become healthy in time!" }
+
+            Write-Host "Elastic CLM stack UP! Kibana: http://localhost:5601"
+          }
