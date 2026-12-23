@@ -1,4 +1,4 @@
-name: Local Infra Stack (Vault, Elastic CLM & OpenTelemetry)
+name: Local Infra Stack (Vault, Elastic CLM, OpenTelemetry & PgVector)
 
 on:
   workflow_dispatch:
@@ -14,15 +14,16 @@ on:
         required: true
         default: "all"
         type: choice
-        options: ["all", "vault", "elastic", "opentelemetry"]
+        options: ["all", "vault", "elastic", "opentelemetry", "pgvector"]
 
-  # Optional IaC trigger: reload Elastic/Jaeger stack only when its config changes
+  # Optional IaC trigger: reload Elastic/Jaeger/PgVector stack only when its config changes
   push:
     branches: [main]
     paths:
       - 'docker-compose-elastic.yml'
       - 'observability/filebeat.yml'
       - 'docker-compose-otel.yml'
+      - 'docker-compose-pgvector.yml'
 
 permissions:
   contents: read
@@ -40,6 +41,7 @@ jobs:
       VAULT_CONFIG: "C:\\vault\\vault.hcl"
       ELS_COMPOSE_FILE: "docker-compose-elastic.yml"
       JAEGER_COMPOSE_FILE: "docker-compose-otel.yml"
+      PGVECTOR_COMPOSE_FILE: "docker-compose-pgvector.yml"
       REPO_DIR: "C:\\workspace\\intelliJ\\learning"
 
     steps:
@@ -109,6 +111,66 @@ jobs:
             Write-Host "Vault is UP and unsealed at $env:VAULT_ADDR"
           }
 
+      # ── PGVECTOR (PostgreSQL + pgvector) ─────────────────────────
+      - name: Manage PgVector DB
+        if: env.COMPONENT == 'all' || env.COMPONENT == 'pgvector'
+        shell: powershell
+        env:
+          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+        run: |
+          $composeArgs = @("-p", "learning", "-f", "$env:REPO_DIR\$env:PGVECTOR_COMPOSE_FILE")
+
+          if ($env:ACTION -eq "status") {
+            podman compose @composeArgs ps pg-vector-db
+            exit 0
+          }
+
+          if ($env:ACTION -eq "stop" -or $env:ACTION -eq "restart") {
+            podman compose @composeArgs rm -sf pg-vector-db
+          }
+
+          if ($env:ACTION -eq "start" -or $env:ACTION -eq "restart") {
+            if (-not $env:VAULT_TOKEN) {
+              throw "Missing VAULT_TOKEN secret in GitHub Environment 'local' for SK7742/infra."
+            }
+
+            $state = podman machine inspect podman-machine-default --format '{{.State}}'
+            if ($state -ne "running") {
+              Write-Host "Starting podman-machine-default..."
+              podman machine start
+            }
+
+            # Pull credentials directly from Vault (never written to .env or printed)
+            $env:VECTOR_DB_USERNAME = (vault kv get -mount=kv -field=VECTOR_DB_USERNAME rag/docker).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $env:VECTOR_DB_USERNAME) { throw "Failed to read VECTOR_DB_USERNAME from Vault kv/rag/docker" }
+
+            $env:VECTOR_DB_PASSWORD = (vault kv get -mount=kv -field=VECTOR_DB_PASSWORD rag/docker).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $env:VECTOR_DB_PASSWORD) { throw "Failed to read VECTOR_DB_PASSWORD from Vault kv/rag/docker" }
+            Write-Host "::add-mask::$env:VECTOR_DB_PASSWORD"
+
+            $dbName = vault kv get -mount=kv -field=VECTOR_DB_NAME rag/docker 2>$null
+            if ($LASTEXITCODE -eq 0 -and $dbName) {
+              $env:VECTOR_DB_NAME = $dbName.Trim()
+            } else {
+              $env:VECTOR_DB_NAME = "rag"
+            }
+
+            podman compose @composeArgs up -d pg-vector-db
+
+            Write-Host "Waiting for PgVector DB..."
+            $ready = $false
+            for ($i = 1; $i -le 30; $i++) {
+              $health = podman inspect learning-pg-vector-db-1 --format '{{.State.Health.Status}}' 2>$null
+              if ($health -eq "healthy") {
+                Write-Host "PgVector DB is healthy on localhost:5432 (db: $env:VECTOR_DB_NAME)"
+                $ready = $true
+                break
+              }
+              Start-Sleep -Seconds 2
+            }
+            if (-not $ready) { throw "PgVector DB did not become healthy in time!" }
+          }
+
       # ── ELASTIC CLM (Elasticsearch + Kibana + Filebeat) ──────────
       - name: Manage Elastic CLM
         if: env.COMPONENT == 'all' || env.COMPONENT == 'elastic'
@@ -166,9 +228,9 @@ jobs:
             Write-Host "Elastic CLM stack UP! url: http://localhost:5601"
           }
           
-      # ── Jaeger ────────────────────────────────────────────────────
+      # ── OpenTelemetry (Jaeger) ───────────────────────────────────
       - name: Jaeger
-        if: env.COMPONENT == 'all' || env.COMPONENT == 'jaeger'
+        if: env.COMPONENT == 'all' || env.COMPONENT == 'opentelemetry'
         shell: powershell
         run: |
           # Ensure Podman machine is running for start/restart
@@ -228,6 +290,7 @@ jobs:
         if: env.ACTION == 'start' || env.ACTION == 'restart'
         shell: powershell
         run: |
-          if ($env:COMPONENT -in @("all", "vault"))   { Write-Host "Vault is UP and unsealed at $env:VAULT_ADDR" }
-          if ($env:COMPONENT -in @("all", "elastic")) { Write-Host "Elastic CLM stack UP! url: http://localhost:5601" }
-          if ($env:COMPONENT -in @("all", "jaeger"))  { Write-Host "Jaeger is UP! url: http://localhost:16686" }
+          if ($env:COMPONENT -in @("all", "vault"))         { Write-Host "Vault is UP and unsealed at $env:VAULT_ADDR" }
+          if ($env:COMPONENT -in @("all", "pgvector"))      { Write-Host "PgVector DB is UP! localhost:5432 (container: pg-vector-db:5432)" }
+          if ($env:COMPONENT -in @("all", "elastic"))       { Write-Host "Elastic CLM stack UP! url: http://localhost:5601" }
+          if ($env:COMPONENT -in @("all", "opentelemetry")) { Write-Host "Jaeger is UP! url: http://localhost:16686" }
