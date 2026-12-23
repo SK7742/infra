@@ -1,4 +1,4 @@
-name: Local Infra Stack (Vault & Elastic CLM)
+name: Local Infra Stack (Vault, Elastic CLM & Jaeger)
 
 on:
   workflow_dispatch:
@@ -14,14 +14,15 @@ on:
         required: true
         default: "all"
         type: choice
-        options: ["all", "vault", "elastic"]
+        options: ["all", "vault", "elastic", "jaeger"]
 
-  # Optional IaC trigger: reload Elastic stack only when its config changes
+  # Optional IaC trigger: reload Elastic/Jaeger stack only when its config changes
   push:
     branches: [main]
     paths:
       - 'docker-compose-elastic.yml'
       - 'observability/filebeat.yml'
+      - 'docker-compose-otel.yml'
 
 permissions:
   contents: read
@@ -37,7 +38,8 @@ jobs:
       COMPONENT: ${{ inputs.component || 'elastic' }}
       VAULT_ADDR: "http://127.0.0.1:8200"
       VAULT_CONFIG: "C:\\vault\\vault.hcl"
-      COMPOSE_FILE: "docker-compose-elastic.yml"
+      ELS_COMPOSE_FILE: "docker-compose-elastic.yml"
+      JAEGER_COMPOSE_FILE: "docker-compose-otel.yml"
       REPO_DIR: "C:\\workspace\\intelliJ\\learning"
 
     steps:
@@ -122,7 +124,7 @@ jobs:
           }
 
           # Use your host project dir so ./logs bind-mount matches IntelliJ + learning-app
-          $composeArgs = @("-p", "learning", "-f", "$env:REPO_DIR\$env:COMPOSE_FILE")
+          $composeArgs = @("-p", "learning", "-f", "$env:REPO_DIR\$env:ELS_COMPOSE_FILE")
 
           switch ($env:ACTION) {
             "status" {
@@ -158,5 +160,68 @@ jobs:
             }
             if (-not $ready) { throw "Elasticsearch did not become healthy in time!" }
 
-            Write-Host "Elastic CLM stack UP! Kibana: http://localhost:5601"
+            Write-Host "Elastic CLM stack UP! url: http://localhost:5601"
           }
+          
+      # ── Jaeger ────────────────────────────────────────────────────
+      - name: Jaeger
+        if: env.COMPONENT == 'all' || env.COMPONENT == 'jaeger'
+        shell: powershell
+        run: |
+          # Ensure Podman machine is running for start/restart
+          if ($env:ACTION -eq "start" -or $env:ACTION -eq "restart") {
+            $state = podman machine inspect podman-machine-default --format '{{.State}}'
+            if ($state -ne "running") {
+              Write-Host "Starting podman-machine-default..."
+              podman machine start
+            }
+          }
+
+          # Use your host project dir & -p learning so Jaeger joins learning_default
+          $composeArgs = @("-p", "learning", "-f", "$env:REPO_DIR\$env:JAEGER_COMPOSE_FILE")
+
+          switch ($env:ACTION) {
+            "status" {
+              podman compose @composeArgs ps jaeger
+            }
+            "stop" {
+              # Stops only Jaeger without tearing down the shared learning_default network
+              podman compose @composeArgs rm -sf jaeger
+            }
+            "restart" {
+              podman compose @composeArgs rm -sf jaeger
+              podman compose @composeArgs up -d jaeger
+            }
+            "start" {
+              podman compose @composeArgs up -d jaeger
+            }
+          }
+
+          if ($env:ACTION -eq "start" -or $env:ACTION -eq "restart") {
+            Write-Host "Waiting for Jaeger UI..."
+            $ready = $false
+            for ($i = 1; $i -le 30; $i++) {
+              try {
+                $r = Invoke-WebRequest -Uri "http://localhost:16686/" -UseBasicParsing -TimeoutSec 3
+                if ($r.StatusCode -eq 200) {
+                  Write-Host "Jaeger UI responding (HTTP 200)"
+                  $ready = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Seconds 2
+              }
+            }
+            if (-not $ready) { throw "Jaeger did not become healthy in time!" }
+
+            Write-Host "Jaeger is UP! url: http://localhost:16686"
+          }
+
+      # ── SUMMARY ──────────────────────────────────────────────────
+      - name: Summary
+        if: env.ACTION == 'start' || env.ACTION == 'restart'
+        shell: powershell
+        run: |
+          if ($env:COMPONENT -in @("all", "vault"))   { Write-Host "Vault is UP and unsealed at $env:VAULT_ADDR" }
+          if ($env:COMPONENT -in @("all", "elastic")) { Write-Host "Elastic CLM stack UP! url: http://localhost:5601" }
+          if ($env:COMPONENT -in @("all", "jaeger"))  { Write-Host "Jaeger is UP! url: http://localhost:16686" }
