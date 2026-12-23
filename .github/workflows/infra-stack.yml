@@ -1,4 +1,4 @@
-name: Local Infra Stack (Vault, Elastic CLM & Jaeger)
+name: Local Infra Stack (Vault, Elastic CLM & OpenTelemetry)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ on:
         required: true
         default: "all"
         type: choice
-        options: ["all", "vault", "elastic", "jaeger"]
+        options: ["all", "vault", "elastic", "opentelemetry"]
 
   # Optional IaC trigger: reload Elastic/Jaeger stack only when its config changes
   push:
